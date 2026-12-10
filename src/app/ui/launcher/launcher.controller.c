@@ -74,7 +74,9 @@ static void show_conf_persistent_error();
 
 static void decoder_error_cb(lv_event_t *e);
 
-static void populate_selected_host(launcher_fragment_t *controller);
+static const pclist_t *pending_launch_host(launcher_fragment_t *controller);
+
+static void open_launch_host(void *userdata);
 
 const lv_fragment_class_t launcher_controller_class = {
         .constructor_cb = launcher_controller,
@@ -170,10 +172,12 @@ static void launcher_view_init(lv_fragment_t *self, lv_obj_t *view) {
 
     update_pclist(fragment);
 
-    populate_selected_host(fragment);
-
+    const pclist_t *launch_host = pending_launch_host(fragment);
     for (const pclist_t *cur = pcmanager_servers(pcmanager); cur != NULL; cur = cur->next) {
-        if (cur->selected) {
+        if (cur == launch_host) {
+            continue;
+        }
+        if (launch_host == NULL && cur->selected) {
             select_pc(fragment, &cur->id, true);
             if (fragment->first_created) {
                 fragment->detail_opened = true;
@@ -199,6 +203,10 @@ static void launcher_view_init(lv_fragment_t *self, lv_obj_t *view) {
         }
     }
     fragment->first_created = false;
+
+    if (launch_host != NULL) {
+        lv_async_call(open_launch_host, fragment);
+    }
 }
 
 static void launcher_view_destroy(lv_fragment_t *self, lv_obj_t *view) {
@@ -208,6 +216,7 @@ static void launcher_view_destroy(lv_fragment_t *self, lv_obj_t *view) {
     app_input_set_group(&controller->global->ui.input, NULL);
     pcmanager_auto_discovery_stop(pcmanager);
 
+    lv_async_call_cancel(open_launch_host, controller);
     controller->pane_initialized = false;
     controller->launch_params = NULL;
 
@@ -232,7 +241,10 @@ void on_pc_added(const uuidstr_t *uuid, void *userdata) {
     if (node == NULL) { return; }
     pclist_item_create(controller, node);
 
-    populate_selected_host(controller);
+    if (node == pending_launch_host(controller)) {
+        // Replacing the app list changes PCManager listeners.
+        lv_async_call(open_launch_host, controller);
+    }
 }
 
 void on_pc_updated(const uuidstr_t *uuid, void *userdata) {
@@ -499,18 +511,21 @@ static void open_help(lv_event_t *event) {
     help_dialog_create();
 }
 
-static void populate_selected_host(launcher_fragment_t *controller) {
-    // Easy and dirty way to select preferred host
-    if (controller->def_host_selected || controller->launch_params == NULL ||
-        uuidstr_is_empty(&controller->launch_params->default_host_uuid)) {
-        return;
+static const pclist_t *pending_launch_host(launcher_fragment_t *controller) {
+    const app_launch_params_t *params = controller->launch_params;
+    if (controller->def_host_selected || params == NULL || uuidstr_is_empty(&params->default_host_uuid)) {
+        return NULL;
     }
-    for (const pclist_t *cur = pcmanager_servers(pcmanager); cur != NULL; cur = cur->next) {
-        if (uuidstr_t_equals_t(&cur->id, &controller->launch_params->default_host_uuid)) {
-            commons_log_info("UI", "Host %s was selected", cur->server->hostname);
-            pcmanager_select(pcmanager, &cur->id);
-            controller->def_host_selected = true;
-            break;
-        }
-    }
+    return pcmanager_node(pcmanager, &params->default_host_uuid);
+}
+
+static void open_launch_host(void *userdata) {
+    launcher_fragment_t *controller = userdata;
+    const pclist_t *node = pending_launch_host(controller);
+    if (node == NULL) { return; }
+
+    controller->def_host_selected = true;
+    commons_log_info("UI", "Opening host %s from launch parameters", node->server->hostname);
+    select_pc(controller, &node->id, true);
+    set_detail_opened(controller, true);
 }
